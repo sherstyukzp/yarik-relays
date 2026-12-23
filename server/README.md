@@ -14,6 +14,15 @@ record points to the server.
 The first build compiles strfry. If it is killed for lack of memory, change
 `make -j2` to `make -j1` in `strfry/Dockerfile`.
 
+On a rented Ubuntu 24.04 server the same can happen without logging in: paste
+`cloud-init.yaml`, with the real domain, into the user data field when creating
+it. The build takes several minutes. Until the DNS record points to the server,
+Caddy keeps retrying the certificate.
+
+To update later, on the server:
+
+    cd /opt/yarik-relays && git pull && cd server && docker compose up -d --build
+
 ## What it does
 
 - Accepts only the event kinds that the apps publish (`strfry/yarik-policy.py`).

@@ -1,0 +1,12 @@
+#cloud-config
+# Paste into the "Cloud config" (user data) field when creating an Ubuntu 24.04
+# server. Replace relay.example.com with the real domain. The server installs
+# Docker and security updates and starts the relay by itself.
+package_update: true
+package_upgrade: true
+packages: [docker.io, docker-buildx, docker-compose-v2, git, unattended-upgrades]
+ssh_pwauth: false
+runcmd:
+  - git clone https://github.com/sherstyukzp/yarik-relays /opt/yarik-relays
+  - echo "RELAY_DOMAIN=relay.example.com" > /opt/yarik-relays/server/.env
+  - docker compose --project-directory /opt/yarik-relays/server up -d --build
