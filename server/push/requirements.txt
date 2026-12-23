@@ -1,0 +1,4 @@
+aiohttp==3.13.2
+coincurve==21.0.0
+cryptography==46.0.3
+httpx[http2]==0.28.1

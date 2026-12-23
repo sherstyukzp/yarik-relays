@@ -8,7 +8,7 @@ event comes from a real app.
 import json
 import sys
 
-TAGGED_KINDS = {24300, 24301, 4300, 4301}  # place chat, presence, notes, courier
+TAGGED_KINDS = {24300, 24301, 24302, 4300, 4301}  # place chat, presence, wake, notes, courier
 PRIVATE_ENVELOPE = 1059
 DELETION = 5
 

@@ -36,6 +36,31 @@ Private messages arrive already encrypted. Whoever runs the server can still
 see the recipient's public key, the size and the time of each envelope, and
 the text of place chats, which are public.
 
+## Pushes
+
+`push/` wakes iPhones whose owners turned pushes on in the app. It is off until
+the server has an APNs key:
+
+1. In the Apple Developer account create a key with "Apple Push Notifications
+   service" and download the `.p8` file. Apple lets you download it only once.
+2. Put it on the server as `secrets/apns.p8`, readable by everyone on the
+   server (`chmod 644`), because the service runs as its own user. Never commit
+   or send it.
+3. Fill in `APNS_KEY_ID` and `APNS_TEAM_ID` in `.env`.
+4. `docker compose --profile push up -d --build`
+
+How it works: next to an encrypted message, the sender's app publishes a "wake"
+event (kind 24302, signed with a one-time key) that names only the recipient's
+public key. The service then asks Apple to show "You have a new message",
+always the same text. Delivery confirmations send no wake.
+
+The service stores the push token, the public key and the day of the last
+registration, and forgets a device after 60 silent days. So the server, and
+Apple through the time of a push, learn that a device received a message, but
+not from whom or what it says. A registration needs a signature of that key.
+
+Tests: `cd push && pip install -r requirements.txt && python -m unittest`.
+
 ## Not covered
 
 - There is no limit on how much one sender may publish. Watch the disk.
