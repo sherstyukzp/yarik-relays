@@ -1,6 +1,7 @@
 # yarik-relays
 
-Public relay data for the Yarik apps (iOS and Android).
+Public relay data for the Yarik apps (iOS and Android). The setup of the project's
+own relay is in [`server/`](server/README.md).
 
 `online_relays_gps.csv` lists Nostr relays with approximate coordinates. The
 apps use it to pick relays for geohash channels. They download it once a day

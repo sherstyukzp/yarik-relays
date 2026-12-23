@@ -1,0 +1,45 @@
+name: yarik-relay
+
+services:
+  relay:
+    build: strfry
+    image: yarik-relay
+    restart: unless-stopped
+    volumes:
+      - data:/data
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 2g
+    logging: &logs
+      driver: json-file
+      options: {max-size: 5m, max-file: "2"}
+
+  cleanup:
+    image: yarik-relay
+    depends_on: [relay]
+    entrypoint: [/usr/local/bin/cleanup.sh]
+    restart: unless-stopped
+    volumes:
+      - data:/data
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging: *logs
+
+  proxy:
+    image: caddy:2
+    depends_on: [relay]
+    restart: unless-stopped
+    ports: ["80:80", "443:443"]
+    environment:
+      RELAY_DOMAIN: ${RELAY_DOMAIN:?set RELAY_DOMAIN in .env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - certificates:/data
+    logging: *logs
+
+volumes:
+  data:
+  certificates:
