@@ -28,6 +28,26 @@ services:
     security_opt: ["no-new-privileges:true"]
     logging: *logs
 
+  # Off until the APNs key exists: docker compose --profile push up -d --build
+  push:
+    build: push
+    profiles: [push]
+    depends_on: [relay]
+    restart: unless-stopped
+    environment:
+      RELAY_DOMAIN: ${RELAY_DOMAIN:?set RELAY_DOMAIN in .env}
+      APNS_KEY_ID: ${APNS_KEY_ID:-}
+      APNS_TEAM_ID: ${APNS_TEAM_ID:-}
+      APNS_TOPIC: ${APNS_TOPIC:-com.ukropsoft.yarik}
+    volumes:
+      - devices:/data
+      - ./secrets/apns.p8:/run/secrets/apns_key:ro
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
+    logging: *logs
+
   proxy:
     image: caddy:2
     depends_on: [relay]
@@ -42,4 +62,5 @@ services:
 
 volumes:
   data:
+  devices:
   certificates:
