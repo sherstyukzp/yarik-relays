@@ -1,0 +1,9 @@
+# Caddy obtains the certificate itself. There is no access log on purpose:
+# it would hold the addresses of the people who use the relay.
+{$RELAY_DOMAIN} {
+	reverse_proxy relay:7777 {
+		# strfry must not learn the address either.
+		header_up -X-Forwarded-For
+		header_up -X-Real-Ip
+	}
+}
