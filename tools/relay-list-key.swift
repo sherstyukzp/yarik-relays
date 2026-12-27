@@ -1,21 +1,27 @@
 #!/usr/bin/env swift
-// Signs the relay list with an Ed25519 key kept in the login keychain of the
-// owner's Mac. The private key is never printed or written to a file.
+// Signs the relay list, and the file about new desktop versions, with an Ed25519
+// key kept in the login keychain of the owner's Mac. The private key is never
+// printed or written to a file.
 //
 //   swift tools/relay-list-key.swift create   make the key, print the public key
 //   swift tools/relay-list-key.swift public   print the public key
 //   swift tools/relay-list-key.swift sign     write online_relays_gps.csv.sig
 //   swift tools/relay-list-key.swift verify   check that file against the key
 //
-// The signature covers the exact bytes of the list and is stored as one line of
+// `sign` and `verify` take another file as well: `sign desktop.json` writes
+// desktop.json.sig.
+//
+// The signature covers the exact bytes of the file and is stored as one line of
 // Base64. Run it from the root of this repository.
 
 import CryptoKit
 import Foundation
 import Security
 
-let list = URL(fileURLWithPath: "online_relays_gps.csv")
-let signatureFile = URL(fileURLWithPath: "online_relays_gps.csv.sig")
+let signedFiles = ["online_relays_gps.csv", "desktop.json"]
+let name = CommandLine.arguments.dropFirst(2).first ?? signedFiles[0]
+let file = URL(fileURLWithPath: name)
+let signatureFile = URL(fileURLWithPath: name + ".sig")
 let item: [String: Any] = [
     kSecClass as String: kSecClassGenericPassword,
     kSecAttrService as String: "Yarik relay list signing key",
@@ -50,9 +56,13 @@ func requireKey() -> Curve25519.Signing.PrivateKey {
     return key
 }
 
-func readList() -> Data {
-    guard let data = try? Data(contentsOf: list), !data.isEmpty else {
-        fail("online_relays_gps.csv not found. Run this from the root of the repository.")
+func readFile() -> Data {
+    // The apps trust whatever this key has signed, so it signs nothing else.
+    guard signedFiles.contains(name) else {
+        fail("This key signs only \(signedFiles.joined(separator: " and ")).")
+    }
+    guard let data = try? Data(contentsOf: file), !data.isEmpty else {
+        fail("\(name) not found. Run this from the root of the repository.")
     }
     return data
 }
@@ -74,22 +84,22 @@ case "public":
 
 case "sign":
     let key = requireKey()
-    guard let signature = try? key.signature(for: readList()) else { fail("Signing failed.") }
+    guard let signature = try? key.signature(for: readFile()) else { fail("Signing failed.") }
     do {
         try Data((signature.base64EncodedString() + "\n").utf8).write(to: signatureFile, options: .atomic)
     } catch {
         fail("Could not write the signature file.")
     }
-    print("Wrote \(signatureFile.lastPathComponent). Commit it together with the list.")
+    print("Wrote \(signatureFile.lastPathComponent). Commit it together with \(name).")
 
 case "verify":
     guard let text = try? String(contentsOf: signatureFile, encoding: .utf8),
           let signature = Data(base64Encoded: text.trimmingCharacters(in: .whitespacesAndNewlines)),
-          requireKey().publicKey.isValidSignature(signature, for: readList()) else {
-        fail("The signature does not match the list.")
+          requireKey().publicKey.isValidSignature(signature, for: readFile()) else {
+        fail("The signature does not match \(name).")
     }
-    print("The signature matches the list.")
+    print("The signature matches \(name).")
 
 default:
-    fail("Usage: swift tools/relay-list-key.swift create|public|sign|verify")
+    fail("Usage: swift tools/relay-list-key.swift create|public|sign|verify [file]")
 }
