@@ -41,3 +41,15 @@ list and try again later.
 
 If the key is lost or leaked, make a new one and ship its public part in an app
 update. Until then installed apps keep the list they have.
+
+## Desktop versions
+
+`desktop.json` tells Yarik for computers which version is the latest, and the
+address, size and SHA-256 hash of each installer. The apps believe it only with
+a signature by the same key. The `yarik-rust` repository makes the file for each
+release. Publish the installers first, then run on the Mac with the key:
+
+    swift tools/relay-list-key.swift sign desktop.json
+    swift tools/relay-list-key.swift verify desktop.json
+
+Commit `desktop.json` and `desktop.json.sig` together.
