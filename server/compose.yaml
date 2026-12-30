@@ -38,10 +38,12 @@ services:
       RELAY_DOMAIN: ${RELAY_DOMAIN:?set RELAY_DOMAIN in .env}
       APNS_KEY_ID: ${APNS_KEY_ID:-}
       APNS_TEAM_ID: ${APNS_TEAM_ID:-}
-      APNS_TOPIC: ${APNS_TOPIC:-com.ukropsoft.yarik}
+      APNS_TOPIC: ${APNS_TOPIC:-com.ukropsoft.Yarik}
+      FCM_PROJECT_ID: ${FCM_PROJECT_ID:-}
     volumes:
       - devices:/data
       - ./secrets/apns.p8:/run/secrets/apns_key:ro
+      - ./secrets/fcm-service-account.json:/run/secrets/fcm_service_account:ro
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]

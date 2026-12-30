@@ -2,12 +2,12 @@
 
 A sender's app publishes, next to the encrypted message, a "wake" event (kind
 24302) that names only the recipient's public key. This service listens for
-those events on the project's relay and asks Apple to show a fixed text on the
+those events on the project's relay and asks Apple or Firebase to wake the
 devices registered for that key. It never sees who wrote or what.
 
 It stores, for each device that turned pushes on: the push token, the public
-key and the day of the last registration. Nothing about messages is stored or
-logged.
+key, the platform and the day of the last registration. Nothing about messages
+is stored or logged.
 """
 import asyncio
 import base64
@@ -27,6 +27,8 @@ from coincurve import PublicKeyXOnly
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric.ec import ECDSA
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+from google.auth.transport.requests import Request as GoogleAuthRequest
+from google.oauth2 import service_account
 
 WAKE_KIND = 24302
 REGISTRATION_KIND = 24303
@@ -37,10 +39,15 @@ DAY = 86400
 # The apps register again at least once a week; a silent device is forgotten.
 FORGET_AFTER_DAYS = 60
 
+PLATFORM_IOS = "ios"
+PLATFORM_ANDROID = "android"
+PLATFORMS = {PLATFORM_IOS, PLATFORM_ANDROID}
+
 APNS_URLS = {
     "production": "https://api.push.apple.com",
     "development": "https://api.sandbox.push.apple.com",
 }
+FCM_SCOPE = "https://www.googleapis.com/auth/firebase.messaging"
 log = logging.getLogger("push")
 
 
@@ -65,8 +72,16 @@ def verify_event(event):
         raise Rejected("bad signature")
 
 
+def is_ios_token(value):
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{64,200}", value) is not None
+
+
+def is_fcm_token(value):
+    return isinstance(value, str) and 20 <= len(value) <= 4096 and re.fullmatch(r"[A-Za-z0-9_:-]+", value) is not None
+
+
 def parse_registration(event, domain, now):
-    """Returns (token, environment, public key) of a valid registration.
+    """Returns (token, environment, platform, public key) of a valid registration.
 
     The signature proves that the device owns the key. Without it anyone could
     learn when a stranger receives messages.
@@ -82,16 +97,22 @@ def parse_registration(event, domain, now):
         raise Rejected("too old or from the future")
     try:
         content = json.loads(event["content"])
-        token, environment = content["token"], content["environment"]
+        token = content["token"]
+        environment = content["environment"]
+        platform = content.get("platform", PLATFORM_IOS)
     except (ValueError, KeyError, TypeError) as error:
         raise Rejected("malformed content") from error
-    if environment not in APNS_URLS or not is_token(token):
+    if platform not in PLATFORMS:
         raise Rejected("malformed content")
-    return token.lower(), environment, event["pubkey"]
-
-
-def is_token(value):
-    return isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{64,200}", value) is not None
+    if platform == PLATFORM_IOS:
+        if environment not in APNS_URLS or not is_ios_token(token):
+            raise Rejected("malformed content")
+        return token.lower(), environment, platform, event["pubkey"]
+    if environment not in APNS_URLS:
+        raise Rejected("malformed content")
+    if not is_fcm_token(token):
+        raise Rejected("malformed content")
+    return token, environment, platform, event["pubkey"]
 
 
 class Devices:
@@ -99,16 +120,26 @@ class Devices:
         self.db = sqlite3.connect(path)
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS devices ("
-            "token TEXT PRIMARY KEY, environment TEXT NOT NULL, pubkey TEXT NOT NULL, day INTEGER NOT NULL)"
+            "token TEXT PRIMARY KEY, environment TEXT NOT NULL, pubkey TEXT NOT NULL, "
+            "day INTEGER NOT NULL, platform TEXT NOT NULL DEFAULT 'ios')"
         )
+        self._ensure_platform_column()
         self.db.execute("CREATE INDEX IF NOT EXISTS by_pubkey ON devices(pubkey)")
         self.db.execute("PRAGMA secure_delete = ON")
 
-    def add(self, token, environment, pubkey, now):
+    def _ensure_platform_column(self):
+        columns = {row[1] for row in self.db.execute("PRAGMA table_info(devices)")}
+        if "platform" not in columns:
+            self.db.execute(
+                f"ALTER TABLE devices ADD COLUMN platform TEXT NOT NULL DEFAULT '{PLATFORM_IOS}'"
+            )
+            self.db.commit()
+
+    def add(self, token, environment, platform, pubkey, now):
         with self.db:
             self.db.execute(
-                "INSERT OR REPLACE INTO devices VALUES (?, ?, ?, ?)",
-                (token, environment, pubkey, int(now // DAY)),
+                "INSERT OR REPLACE INTO devices VALUES (?, ?, ?, ?, ?)",
+                (token, environment, pubkey, int(now // DAY), platform),
             )
             self.db.execute(
                 "DELETE FROM devices WHERE pubkey = ? AND token NOT IN "
@@ -126,7 +157,7 @@ class Devices:
 
     def of(self, pubkey):
         return self.db.execute(
-            "SELECT token, environment FROM devices WHERE pubkey = ?", (pubkey,)
+            "SELECT token, environment, platform FROM devices WHERE pubkey = ?", (pubkey,)
         ).fetchall()
 
 
@@ -158,6 +189,34 @@ def b64url(data):
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
 
 
+def fcm_payload(token):
+    """High-priority data-only wake; no notification body or sender metadata."""
+    return {
+        "message": {
+            "token": token,
+            "android": {"priority": "HIGH"},
+            "data": {"wake": "1"},
+        }
+    }
+
+
+def fcm_token_is_dead(status_code, body):
+    """True when Firebase says the registration token should be removed."""
+    if status_code == 404:
+        return True
+    if status_code != 400:
+        return False
+    try:
+        error = body.get("error", {})
+    except AttributeError:
+        return False
+    for detail in error.get("details") or []:
+        if detail.get("errorCode") in ("UNREGISTERED", "INVALID_ARGUMENT"):
+            return True
+    message = (error.get("message") or "").upper()
+    return "INVALID_ARGUMENT" in message or "UNREGISTERED" in message
+
+
 class Apns:
     PAYLOAD = {
         "aps": {
@@ -183,8 +242,9 @@ class Apns:
             self.jwt, self.jwt_time = f"{head}.{body}.{signature}", now
         return f"bearer {self.jwt}"
 
-    async def send(self, token, environment, now):
+    async def send(self, token, environment, platform, now):
         """Returns False when the token no longer works."""
+        del platform
         response = await self.http.post(
             f"{self.urls[environment]}/3/device/{token}",
             json=self.PAYLOAD,
@@ -207,43 +267,97 @@ class Apns:
         return not (response.status_code == 410 or reason in ("BadDeviceToken", "DeviceTokenNotForTopic"))
 
 
+class Fcm:
+    def __init__(self, credentials, project_id, http=None):
+        self.credentials = credentials
+        self.project_id = project_id
+        self.http = http or httpx.AsyncClient(timeout=15)
+        self.url = f"https://fcm.googleapis.com/v1/projects/{project_id}/messages:send"
+
+    def access_token(self):
+        if not self.credentials.valid:
+            self.credentials.refresh(GoogleAuthRequest())
+        return self.credentials.token
+
+    async def send(self, token, environment, platform, now):
+        """Returns False when the token no longer works."""
+        del environment, now
+        if platform != PLATFORM_ANDROID:
+            return True
+        response = await self.http.post(
+            self.url,
+            json=fcm_payload(token),
+            headers={"Authorization": f"Bearer {self.access_token()}"},
+        )
+        if response.status_code == 200:
+            return True
+        try:
+            body = response.json()
+        except ValueError:
+            body = {}
+        log.warning("Firebase refused a push: %s %s", response.status_code, body.get("error", {}).get("status"))
+        return not fcm_token_is_dead(response.status_code, body)
+
+
+class PushRouter:
+    def __init__(self, apns, fcm=None):
+        self.apns = apns
+        self.fcm = fcm
+
+    async def send(self, token, environment, platform, now):
+        if platform == PLATFORM_ANDROID:
+            if self.fcm is None:
+                return True
+            return await self.fcm.send(token, environment, platform, now)
+        return await self.apns.send(token, environment, platform, now)
+
+
 class Gateway:
-    def __init__(self, devices, sender, domain, relay_url, clock=time.time):
+    def __init__(self, devices, sender, domain, relay_url, clock=time.time, android_push=False):
         self.devices, self.sender = devices, sender
         self.domain, self.relay_url, self.clock = domain, relay_url, clock
+        self.android_push = android_push
         self.limiter = Limiter()
 
     async def register(self, request):
         try:
-            token, environment, pubkey = parse_registration(await read_json(request), self.domain, self.clock())
+            token, environment, platform, pubkey = parse_registration(
+                await read_json(request), self.domain, self.clock()
+            )
         except Rejected as error:
             return web.json_response({"error": str(error)}, status=400)
-        self.devices.add(token, environment, pubkey, self.clock())
+        if platform == PLATFORM_ANDROID and not self.android_push:
+            return web.json_response({"error": "android push not configured"}, status=503)
+        self.devices.add(token, environment, platform, pubkey, self.clock())
         return web.Response(status=204)
 
     async def unregister(self, request):
         """Knowing the token is enough, so a wiped device needs no key for it."""
         try:
-            token = (await read_json(request)).get("token")
-        except (Rejected, AttributeError):
+            body = await read_json(request)
+            token = body.get("token")
+        except Rejected:
             token = None
-        if not is_token(token):
+        except AttributeError:
+            token = None
+        if not is_ios_token(token) and not is_fcm_token(token):
             return web.json_response({"error": "malformed token"}, status=400)
-        self.devices.remove(token.lower())
+        normalized = token.lower() if is_ios_token(token) else token
+        self.devices.remove(normalized)
         return web.Response(status=204)
 
     async def wake(self, event):
         for tag in event["tags"]:
             if len(tag) >= 2 and tag[0] == "p":
-                for token, environment in self.devices.of(tag[1]):
+                for token, environment, platform in self.devices.of(tag[1]):
                     now = self.clock()
                     if not self.limiter.allows(token, now):
                         continue
                     try:
-                        if not await self.sender.send(token, environment, now):
+                        if not await self.sender.send(token, environment, platform, now):
                             self.devices.remove(token)
                     except httpx.HTTPError as error:
-                        log.warning("Apple is unreachable: %s", type(error).__name__)
+                        log.warning("push provider is unreachable: %s", type(error).__name__)
                 return  # one recipient per event
 
     async def listen(self):
@@ -298,20 +412,44 @@ async def read_json(request):
         raise Rejected("not JSON") from error
 
 
+def load_fcm(path, project_id_env):
+    if not path or not os.path.isfile(path) or os.path.getsize(path) == 0:
+        return None
+    try:
+        with open(path, encoding="utf-8") as file:
+            info = json.load(file)
+    except (OSError, json.JSONDecodeError) as error:
+        log.warning("FCM service account unreadable: %s", type(error).__name__)
+        return None
+    project_id = project_id_env or info.get("project_id")
+    if not project_id:
+        raise SystemExit("FCM service account has no project_id; set FCM_PROJECT_ID")
+    credentials = service_account.Credentials.from_service_account_file(path, scopes=[FCM_SCOPE])
+    return Fcm(credentials, project_id)
+
+
 def main():
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)  # its lines contain tokens
-    environment = os.environ
+    env = os.environ
     urls = APNS_URLS
-    if test_url := environment.get("APNS_TEST_URL"):
+    if test_url := env.get("APNS_TEST_URL"):
         urls = {name: test_url for name in APNS_URLS}
-    with open(environment.get("APNS_KEY_FILE", "/run/secrets/apns_key"), "rb") as file:
-        sender = Apns(
-            file.read(), environment["APNS_KEY_ID"], environment["APNS_TEAM_ID"], environment["APNS_TOPIC"], urls
+    with open(env.get("APNS_KEY_FILE", "/run/secrets/apns_key"), "rb") as file:
+        apns = Apns(
+            file.read(), env["APNS_KEY_ID"], env["APNS_TEAM_ID"], env["APNS_TOPIC"], urls
         )
+    fcm_path = env.get("FCM_SERVICE_ACCOUNT_FILE", "/run/secrets/fcm_service_account")
+    fcm = load_fcm(fcm_path, env.get("FCM_PROJECT_ID"))
+    if fcm:
+        log.info("android push enabled (FCM HTTP v1)")
+    sender = PushRouter(apns, fcm)
     gateway = Gateway(
-        Devices(environment.get("DATABASE", "/data/devices.db")), sender,
-        environment["RELAY_DOMAIN"], environment.get("RELAY_URL", "ws://relay:7777"),
+        Devices(env.get("DATABASE", "/data/devices.db")),
+        sender,
+        env["RELAY_DOMAIN"],
+        env.get("RELAY_URL", "ws://relay:7777"),
+        android_push=fcm is not None,
     )
     web.run_app(gateway.app(), port=8080, access_log=None, print=None)
 
