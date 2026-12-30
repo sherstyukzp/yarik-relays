@@ -9,4 +9,6 @@ ssh_pwauth: false
 runcmd:
   - git clone https://github.com/sherstyukzp/yarik-relays /opt/yarik-relays
   - echo "RELAY_DOMAIN=relay.example.com" > /opt/yarik-relays/server/.env
+  # Pushes: add secrets/apns.p8, APNS_KEY_ID, APNS_TEAM_ID, APNS_TOPIC=com.ukropsoft.Yarik
+  # Android (optional): secrets/fcm-service-account.json and the FCM volume in compose.yaml
   - docker compose --project-directory /opt/yarik-relays/server up -d --build
